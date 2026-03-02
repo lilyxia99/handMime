@@ -199,7 +199,9 @@ function toScene3D(kp2d, kp3d, handDepth) {
 }
 
 function draw() {
+  blendMode(BLEND);
   background(0, 0, 8);
+  blendMode(ADD);
   ambientLight(40);
   pointLight(220, 80, 255, 0, -100, 300);
 
