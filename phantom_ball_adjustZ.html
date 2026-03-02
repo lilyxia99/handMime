@@ -40,10 +40,14 @@
 
 <div id="ui">
   <button onclick="particles = []">清除轨迹</button>
-  <button onclick="rotX = 0.25; rotY = 0; viewScale = 1">复位视角</button>
+  <button id="calibBtn" onclick="startCalibration()">校准深度</button>
+  <button onclick="rotX = 0; rotY = 0; viewScale = 1">正视图</button>
+  <button onclick="rotX = 0; rotY = -HALF_PI; viewScale = 1">左视图</button>
+  <button onclick="rotX = HALF_PI; rotY = 0; viewScale = 1">俯视图</button>
   <label><input type="checkbox" id="autoSpin"> 自动旋转</label>
   <span>粒子: <span id="pcount">0</span></span>
   <label><input type="checkbox" id="showSkel" checked> 显示骨骼</label>
+  <label><input type="checkbox" id="fadeOut" checked> 粒子消散</label>
   <label>球大小: <input type="range" id="sizeSlider" min="2" max="14" value="5" style="width:70px"></label>
   <label>Z 放大: <input type="range" id="zScale" min="50" max="2000" value="600" style="width:80px"> <span id="zScaleVal">600</span></label>
 </div>
@@ -60,6 +64,14 @@ let particles = [];
 let rotX = 0.25, rotY = 0;
 let viewScale = 1;
 let dragging = false;
+
+// 校准
+let calibState = 'idle'; // 'idle' | 'waitNear' | 'waitFar' | 'done'
+let calibNearPalm = null;
+let calibFarPalm = null;
+let calibSamples = [];
+let smoothedSpan = null; // 平滑后的 handSpan
+const SMOOTH_FACTOR = 0.15; // EMA 平滑系数，越小越平滑（抗旋转抖动）
 
 function preload() {
   ml5.setBackend('webgl');
@@ -91,7 +103,7 @@ class Particle {
     this.alpha = 230;
     this.decay = random(0.4, 1.1);
   }
-  update() { this.alpha -= this.decay; }
+  update() { if (document.getElementById('fadeOut').checked) this.alpha -= this.decay; }
   dead() { return this.alpha <= 0; }
   show() {
     push();
@@ -113,12 +125,20 @@ function gotHands(results) {
     // 实时显示 z 原始值，帮助理解范围
     let kp2d = results[0].keypoints;
     if (kp2d && kp2d.length >= 21) {
+      let span = getSmoothedSpan(kp2d);
       let depth = estimateHandDepth(kp2d);
-      let wx = kp2d[0].x, wy = kp2d[0].y;
-      let mx = kp2d[9].x, my = kp2d[9].y;
-      let palmPx = Math.sqrt((mx - wx) * (mx - wx) + (my - wy) * (my - wy));
-      document.getElementById('debug').textContent =
-        `palmSize: ${palmPx.toFixed(0)}px  depth: ${depth.toFixed(2)}  (近=正, 远=负)`;
+      // 校准采样（用平滑后的值）
+      if (calibState === 'waitNear' || calibState === 'waitFar') {
+        calibSamples.push(span);
+        if (calibSamples.length > 60) calibSamples.shift();
+      }
+      let dbg = `handSpan: ${span.toFixed(0)}px  depth: ${depth.toFixed(2)}  (近=正, 远=负)`;
+      if (calibState === 'done') {
+        dbg += `  [校准 近=${calibNearPalm.toFixed(0)} 远=${calibFarPalm.toFixed(0)}]`;
+      } else if (calibState !== 'idle') {
+        dbg += `  [采样中: ${calibSamples.length}帧]`;
+      }
+      document.getElementById('debug').textContent = dbg;
     }
     document.getElementById('status').textContent = `检测到 ${results.length} 只手`;
   } else {
@@ -169,18 +189,11 @@ function setup() {
 // 手越近 → palmSize 越大 → baseZ 越大（正值靠近观察者）
 // 手越远 → palmSize 越小 → baseZ 越小（负值远离观察者）
 function estimateHandDepth(kp2d) {
-  // 手腕(0) 到 中指根部(9) 的像素距离 = 手掌大小
-  let wx = kp2d[0].x, wy = kp2d[0].y;
-  let mx = kp2d[9].x, my = kp2d[9].y;
-  let palmSize = Math.sqrt((mx - wx) * (mx - wx) + (my - wy) * (my - wy));
-  // 透视修正: 像素大小与距离成反比 (size ∝ 1/distance)
-  // 用 refSize/palmSize 得到距离比，再转为深度偏移
-  // palmSize 大(近) → ratio 小 → depth 正; palmSize 小(远) → ratio 大 → depth 负
-  let refSize = 150;
-  let depthRatio = refSize / Math.max(palmSize, 20); // 防除零
-  // depthRatio: 1.0 = 参考距离, <1 = 更近, >1 = 更远
-  // 转换: 近(0.5) → +1, 参考(1.0) → 0, 远(2.0) → -1
-  return 1.0 - depthRatio;
+  let span = getSmoothedSpan(kp2d);
+  if (calibState === 'done' && calibNearPalm && calibFarPalm) {
+    return map(span, calibFarPalm, calibNearPalm, -1, 1);
+  }
+  return Math.log(Math.max(span, 10) / 120);
 }
 
 // 将 keypoints (x,y) + keypoints3D (z) 合并转换为 3D 坐标
@@ -190,7 +203,7 @@ function toScene3D(kp2d, kp3d, handDepth) {
   // 手指相对于手掌的局部深度
   let localZ = (kp3d && kp3d.z != null) ? kp3d.z : 0;
   // 总深度 = 手掌整体深度(大范围) + 手指局部深度(小范围)
-  let totalZ = handDepth * 200 + localZ * zScale;
+  let totalZ = handDepth * -400 + localZ * zScale;
   return [
     map(kp2d.x, 0, 640, 300, -300),   // x: 翻转使镜像自然
     map(kp2d.y, 0, 480, -220, 220),    // y: 正常映射
@@ -266,6 +279,67 @@ function drawSkeleton(hand, handDepth) {
     pop();
   }
 }
+
+// ---- 校准逻辑 ----
+// 用手掌刚性三角形（手腕0、食指根5、小指根17）估算手的大小
+// 这三点组成手掌骨架，不受手指弯曲影响
+// 取三条边的最大值，旋转时某条缩短但另一条补偿
+function dist2d(a, b) {
+  let dx = a.x - b.x, dy = a.y - b.y;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+function computeHandSpan(kp2d) {
+  let d1 = dist2d(kp2d[0], kp2d[5]);   // 手腕 → 食指根
+  let d2 = dist2d(kp2d[0], kp2d[17]);  // 手腕 → 小指根
+  let d3 = dist2d(kp2d[5], kp2d[17]);  // 食指根 → 小指根
+  return Math.max(d1, d2, d3);
+}
+
+// 带指数平滑的手大小，过滤旋转瞬间跳变
+function getSmoothedSpan(kp2d) {
+  let raw = computeHandSpan(kp2d);
+  if (smoothedSpan === null) {
+    smoothedSpan = raw;
+  } else {
+    smoothedSpan = smoothedSpan * (1 - SMOOTH_FACTOR) + raw * SMOOTH_FACTOR;
+  }
+  return smoothedSpan;
+}
+
+function startCalibration() {
+  calibState = 'waitNear';
+  calibNearPalm = null;
+  calibFarPalm = null;
+  calibSamples = [];
+  smoothedSpan = null; // 重置平滑
+  document.getElementById('status').textContent = '① 把手尽量靠近摄像头，然后按空格确认';
+  document.getElementById('calibBtn').textContent = '校准中...';
+}
+
+function median(arr) {
+  let sorted = [...arr].sort((a, b) => a - b);
+  let mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+document.addEventListener('keydown', e => {
+  if (e.code !== 'Space') return;
+  if (calibState === 'waitNear' && calibSamples.length > 0) {
+    e.preventDefault();
+    calibNearPalm = median(calibSamples);
+    calibSamples = [];
+    calibState = 'waitFar';
+    document.getElementById('status').textContent = '② 把手尽量远离摄像头，然后按空格确认';
+  } else if (calibState === 'waitFar' && calibSamples.length > 0) {
+    e.preventDefault();
+    calibFarPalm = median(calibSamples);
+    calibSamples = [];
+    calibState = 'done';
+    document.getElementById('status').textContent =
+      `校准完成！近=${calibNearPalm.toFixed(0)}px  远=${calibFarPalm.toFixed(0)}px`;
+    document.getElementById('calibBtn').textContent = '重新校准';
+  }
+});
 
 function drawGrid() {
   stroke(200, 0, 40, 10);
