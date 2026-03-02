@@ -3,7 +3,13 @@
     "allow": [
       "WebFetch(domain:docs.ml5js.org)",
       "WebFetch(domain:editor.p5js.org)",
-      "WebFetch(domain:github.com)"
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:kinectron.github.io)",
+      "WebFetch(domain:www.npmjs.com)",
+      "WebFetch(domain:snyk.io)",
+      "WebFetch(domain:developer-archive.leapmotion.com)",
+      "WebFetch(domain:www.adafruit.com)"
     ]
   }
 }

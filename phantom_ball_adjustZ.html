@@ -34,6 +34,42 @@
     label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
     #status { margin-top: 8px; font-size: 11px; color: #444; letter-spacing: 0.06em; }
     #debug { margin-top: 6px; font-size: 10px; color: #333; font-family: monospace; }
+
+    /* 校准浮层 */
+    #calibOverlay {
+      display: none;
+      position: fixed; inset: 0;
+      background: rgba(0,0,0,0.82);
+      z-index: 100;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 20px;
+      font-family: 'Helvetica Neue', sans-serif;
+    }
+    #calibOverlay.active { display: flex; }
+    #calibOverlay .step-num {
+      font-size: 48px; font-weight: 700;
+      color: rgba(255,255,255,0.15);
+    }
+    #calibOverlay .step-title {
+      font-size: 20px; font-weight: 600; color: #fff;
+    }
+    #calibOverlay .step-desc {
+      font-size: 14px; color: #999; max-width: 400px;
+      text-align: center; line-height: 1.7;
+    }
+    #calibOverlay .step-hint {
+      margin-top: 16px; font-size: 13px; color: #555;
+      animation: pulse 1.5s ease-in-out infinite;
+    }
+    #calibOverlay .step-samples {
+      font-size: 11px; color: #444; font-family: monospace;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 0.4; }
+      50% { opacity: 1; }
+    }
   </style>
 </head>
 <body>
@@ -41,9 +77,9 @@
 <div id="ui">
   <button onclick="particles = []">清除轨迹</button>
   <button id="calibBtn" onclick="startCalibration()">校准深度</button>
-  <button onclick="rotX = 0; rotY = 0; viewScale = 1">正视图</button>
-  <button onclick="rotX = 0; rotY = -HALF_PI; viewScale = 1">左视图</button>
-  <button onclick="rotX = HALF_PI; rotY = 0; viewScale = 1">俯视图</button>
+  <button onclick="rotX = 0; rotY = PI; viewScale = 1">正视图</button>
+  <button onclick="rotX = 0; rotY = PI - HALF_PI; viewScale = 1">左视图</button>
+  <button onclick="rotX = -HALF_PI; rotY = PI; viewScale = 1">俯视图</button>
   <label><input type="checkbox" id="autoSpin"> 自动旋转</label>
   <span>粒子: <span id="pcount">0</span></span>
   <label><input type="checkbox" id="showSkel" checked> 显示骨骼</label>
@@ -54,6 +90,14 @@
 <div id="status">加载中...</div>
 <div id="debug">z raw: —</div>
 
+<div id="calibOverlay">
+  <div class="step-num" id="calibStepNum"></div>
+  <div class="step-title" id="calibStepTitle"></div>
+  <div class="step-desc" id="calibStepDesc"></div>
+  <div class="step-samples" id="calibStepSamples"></div>
+  <div class="step-hint" id="calibStepHint"></div>
+</div>
+
 <script src="https://unpkg.com/ml5@0.20.0-alpha.3/dist/ml5.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
 
@@ -61,7 +105,7 @@
 let handPose, video;
 let hands = [];
 let particles = [];
-let rotX = 0.25, rotY = 0;
+let rotX = 0.25, rotY = Math.PI;
 let viewScale = 1;
 let dragging = false;
 
@@ -70,8 +114,15 @@ let calibState = 'idle'; // 'idle' | 'waitNear' | 'waitFar' | 'done'
 let calibNearPalm = null;
 let calibFarPalm = null;
 let calibSamples = [];
-let smoothedSpan = null; // 平滑后的 handSpan
-const SMOOTH_FACTOR = 0.15; // EMA 平滑系数，越小越平滑（抗旋转抖动）
+const SMOOTH_FACTOR = 0.15;
+const SIZE_SMOOTH_FACTOR = 0.04;  // 大小归一化用更重的惯性，翻转手掌时不跳
+const MAX_DEPTH_CHANGE = 0.035;   // 每帧最大深度变化，钳制旋转突变
+let refSpan = 120;                // 用于归一化手大小的参考 span
+// 每只手独立的平滑状态  sizeSpan: 专用于大小归一化的慢速平滑
+let handStates = [
+  {span: null, depth: 0, sizeSpan: null, span3D: null, projSpan3D: null, changeRate: 0, wx: null, wy: null},
+  {span: null, depth: 0, sizeSpan: null, span3D: null, projSpan3D: null, changeRate: 0, wx: null, wy: null}
+];
 
 function preload() {
   ml5.setBackend('webgl');
@@ -125,14 +176,16 @@ function gotHands(results) {
     // 实时显示 z 原始值，帮助理解范围
     let kp2d = results[0].keypoints;
     if (kp2d && kp2d.length >= 21) {
-      let span = getSmoothedSpan(kp2d);
-      let depth = estimateHandDepth(kp2d);
-      // 校准采样（用平滑后的值）
+      let rawSpan = computeHandSpan(kp2d);
+      // 校准采样用原始值
       if (calibState === 'waitNear' || calibState === 'waitFar') {
-        calibSamples.push(span);
+        calibSamples.push(rawSpan);
         if (calibSamples.length > 60) calibSamples.shift();
+        updateCalibSampleDisplay();
       }
-      let dbg = `handSpan: ${span.toFixed(0)}px  depth: ${depth.toFixed(2)}  (近=正, 远=负)`;
+      let hs = handStates[0];
+      let gate = 1 - constrain((hs.changeRate - 0.02) / 0.06, 0, 1);
+      let dbg = `span: ${rawSpan.toFixed(0)}px  depth: ${hs.depth.toFixed(2)}  gate: ${gate.toFixed(0) == 1 ? '●' : gate.toFixed(0) == 0 ? '○' : '◐'}`;
       if (calibState === 'done') {
         dbg += `  [校准 近=${calibNearPalm.toFixed(0)} 远=${calibFarPalm.toFixed(0)}]`;
       } else if (calibState !== 'idle') {
@@ -188,27 +241,125 @@ function setup() {
 // 用手掌在画面中的大小估算手到摄像机的距离
 // 手越近 → palmSize 越大 → baseZ 越大（正值靠近观察者）
 // 手越远 → palmSize 越小 → baseZ 越小（负值远离观察者）
-function estimateHandDepth(kp2d) {
-  let span = getSmoothedSpan(kp2d);
-  if (calibState === 'done' && calibNearPalm && calibFarPalm) {
-    return map(span, calibFarPalm, calibNearPalm, -1, 1);
+// 每帧每只手调用一次，更新并返回该手的 {span, depth}
+function updateHandState(kp2d, kp3d, hi) {
+  // 动态扩展，防止 hi 超出数组长度
+  while (hi >= handStates.length) {
+    handStates.push({span: null, depth: 0, sizeSpan: null, span3D: null, projSpan3D: null, changeRate: 0, wx: null, wy: null});
   }
-  return Math.log(Math.max(span, 10) / 120);
+  let hs = handStates[hi];
+  let rawSpan = computeHandSpan(kp2d);
+
+  // ---- 旋转检测门控 ----
+  // 真正的前后移动：span 缓慢持续变化（<2%/帧）
+  // 手掌旋转：span 快速剧变（>5%/帧）
+  // 用平滑的变化率来控制深度更新：变化越快越冻结
+  let instantChange = (hs.span !== null)
+    ? Math.abs(rawSpan - hs.span) / Math.max(hs.span, 10)
+    : 0;
+  hs.changeRate = hs.changeRate * 0.7 + instantChange * 0.3;
+  // 门控: changeRate < 0.02 → 全开(1), > 0.08 → 全关(0)
+  let depthGate = 1 - constrain((hs.changeRate - 0.02) / 0.06, 0, 1);
+
+  // ---- 手腕位置平滑 ----
+  // 旋转时用很重的惯性锁住手腕，正常移动时快速跟踪
+  let wristRaw = kp2d[0];
+  let wSmooth = 0.3 * depthGate + 0.03 * (1 - depthGate);
+  if (hs.wx === null) {
+    hs.wx = wristRaw.x;
+    hs.wy = wristRaw.y;
+  } else {
+    hs.wx = hs.wx * (1 - wSmooth) + wristRaw.x * wSmooth;
+    hs.wy = hs.wy * (1 - wSmooth) + wristRaw.y * wSmooth;
+  }
+
+  // 快速平滑 span（用于深度计算）
+  if (hs.span === null) {
+    hs.span = rawSpan;
+  } else {
+    hs.span = hs.span * (1 - SMOOTH_FACTOR) + rawSpan * SMOOTH_FACTOR;
+  }
+
+  // 慢速平滑 sizeSpan（用于大小归一化）
+  // 旋转时几乎冻结，防止翻转手掌导致 sizeScale 变化 → 位置偏移
+  let sizeSmoothGated = SIZE_SMOOTH_FACTOR * depthGate + 0.002 * (1 - depthGate);
+  if (hs.sizeSpan === null) {
+    hs.sizeSpan = rawSpan;
+  } else {
+    hs.sizeSpan = hs.sizeSpan * (1 - sizeSmoothGated) + rawSpan * sizeSmoothGated;
+  }
+
+  // 3D span: 手掌的真实物理尺寸，不受朝向和距离影响
+  if (kp3d && kp3d.length >= 21) {
+    let s3d = computeHandSpan3D(kp3d);
+    if (s3d > 0.001) {
+      if (hs.span3D === null) hs.span3D = s3d;
+      else hs.span3D = hs.span3D * 0.92 + s3d * 0.08;
+    }
+    // 投影 3D span（只用 x,y）—— 与 2D span 受相同的朝向缩短
+    let ps = computeProjectedSpan3D(kp3d);
+    if (ps > 0.001) {
+      if (hs.projSpan3D === null) hs.projSpan3D = ps;
+      else hs.projSpan3D = hs.projSpan3D * 0.85 + ps * 0.15;
+    }
+  }
+
+  // 修正深度用 span：用 (全3D / 投影3D) 消除朝向对 span 的影响
+  // 手掌正对：correction ≈ 1，手掌侧转：correction > 1 把缩短补回来
+  let depthSpan = hs.span;
+  if (hs.span3D > 0.001 && hs.projSpan3D > 0.001) {
+    let correction = constrain(hs.span3D / hs.projSpan3D, 0.5, 3.0);
+    depthSpan = hs.span * correction;
+  }
+
+  // 原始深度 —— 使用朝向修正后的 depthSpan
+  let rawDepth;
+  if (calibState === 'done' && calibNearPalm && calibFarPalm) {
+    rawDepth = map(depthSpan, calibFarPalm, calibNearPalm, -1, 1);
+    rawDepth = constrain(rawDepth, -1.5, 1.5);
+  } else {
+    rawDepth = Math.log(Math.max(depthSpan, 10) / 120);
+  }
+  // 速率钳制 × 门控
+  let delta = rawDepth - hs.depth;
+  delta = Math.max(-MAX_DEPTH_CHANGE, Math.min(MAX_DEPTH_CHANGE, delta));
+  delta *= depthGate;   // 旋转时冻结，平移时放行
+  hs.depth += delta;
+  hs.depth = constrain(hs.depth, -1.5, 1.5);
+  return hs;
 }
 
 // 将 keypoints (x,y) + keypoints3D (z) 合并转换为 3D 坐标
-// handDepth: 整只手的深度偏移（来自 estimateHandDepth）
-function toScene3D(kp2d, kp3d, handDepth) {
-  let zScale = parseFloat(document.getElementById('zScale').value);
-  // 手指相对于手掌的局部深度
-  let localZ = (kp3d && kp3d.z != null) ? kp3d.z : 0;
-  // 总深度 = 手掌整体深度(大范围) + 手指局部深度(小范围)
-  let totalZ = handDepth * -400 + localZ * zScale;
-  return [
-    map(kp2d.x, 0, 640, 300, -300),   // x: 翻转使镜像自然
-    map(kp2d.y, 0, 480, -220, 220),    // y: 正常映射
-    totalZ                              // z: 整体深度 + 局部深度
-  ];
+// 手大小归一化：以手腕为锚点，各关键点偏移按 refSpan/当前span 缩放
+// 这样无论手离摄像头多远，3D 中手的尺寸始终一致
+function toScene3D(kp2d, kp3d, handDepth, wrist2d, kp3d_wrist, span3D) {
+  let zScaleVal = parseFloat(document.getElementById('zScale').value);
+
+  // 手腕锚点的场景坐标（来自平滑后的 2D 手腕位置）
+  let wx = map(wrist2d.x, 0, 640, 300, -300);
+  let wy = map(wrist2d.y, 0, 480, -220, 220);
+
+  // 优先使用 3D 关键点计算偏移 —— 不受手掌朝向影响
+  // kp3d 是手的真实 3D 结构，翻转手掌时偏移量恒定
+  if (kp3d && kp3d_wrist && span3D > 0.001) {
+    let scale3D = refSpan / span3D;   // kp3d 单位 → 像素等价单位（恒定值）
+    let dx = (kp3d.x - kp3d_wrist.x) * scale3D;
+    let dy = (kp3d.y - kp3d_wrist.y) * scale3D;
+    let dz = (kp3d.z - kp3d_wrist.z);
+
+    let sceneX = wx - dx * (600 / 640);
+    let sceneY = wy + dy * (440 / 480);
+    let totalZ = handDepth * -400 + dz * zScaleVal;
+    return [sceneX, sceneY, totalZ];
+  }
+
+  // 后备：纯 2D（无 3D 数据时）
+  let offX = (kp2d.x - wrist2d.x);
+  let offY = (kp2d.y - wrist2d.y);
+  let sceneX = wx - offX * (600 / 640);
+  let sceneY = wy + offY * (440 / 480);
+  let totalZ = handDepth * -400;
+  return [sceneX, sceneY, totalZ];
 }
 
 function draw() {
@@ -229,22 +380,25 @@ function draw() {
 
   drawGrid();
 
-  for (let hand of hands) {
+  for (let hi = 0; hi < hands.length; hi++) {
+    let hand = hands[hi];
     let kp2d = hand.keypoints;
     let kp3d = hand.keypoints3D;
     if (!kp2d || kp2d.length < 21) continue;
 
-    let handDepth = estimateHandDepth(kp2d);
+    let hs = updateHandState(kp2d, kp3d, hi);
+    let smoothWrist = {x: hs.wx, y: hs.wy};
+    let wrist3D = kp3d ? kp3d[0] : null;
 
     for (let ti = 0; ti < TIP_IDX.length; ti++) {
       let idx = TIP_IDX[ti];
-      let [sx, sy, sz] = toScene3D(kp2d[idx], kp3d ? kp3d[idx] : null, handDepth);
+      let [sx, sy, sz] = toScene3D(kp2d[idx], kp3d ? kp3d[idx] : null, hs.depth, smoothWrist, wrist3D, hs.span3D);
       if (random() < 0.6) {
         particles.push(new Particle(sx, sy, sz, TIP_HUE[ti]));
       }
     }
     if (document.getElementById('showSkel').checked) {
-      drawSkeleton(hand, handDepth);
+      drawSkeleton(hand, hs.depth, smoothWrist, wrist3D, hs.span3D);
     }
   }
 
@@ -257,7 +411,7 @@ function draw() {
   document.getElementById('pcount').textContent = particles.length;
 }
 
-function drawSkeleton(hand, handDepth) {
+function drawSkeleton(hand, handDepth, wrist, wrist3D, span3D) {
   let kps = hand.keypoints;
   let kp3d = hand.keypoints3D;
   if (!kps || kps.length < 21) return;
@@ -265,12 +419,12 @@ function drawSkeleton(hand, handDepth) {
   strokeWeight(1);
   noFill();
   for (let [a, b] of CONNECTIONS) {
-    let [ax, ay, az] = toScene3D(kps[a], kp3d ? kp3d[a] : null, handDepth);
-    let [bx, by, bz] = toScene3D(kps[b], kp3d ? kp3d[b] : null, handDepth);
+    let [ax, ay, az] = toScene3D(kps[a], kp3d ? kp3d[a] : null, handDepth, wrist, wrist3D, span3D);
+    let [bx, by, bz] = toScene3D(kps[b], kp3d ? kp3d[b] : null, handDepth, wrist, wrist3D, span3D);
     line(ax, ay, az, bx, by, bz);
   }
   for (let i = 0; i < kps.length; i++) {
-    let [x, y, z] = toScene3D(kps[i], kp3d ? kp3d[i] : null, handDepth);
+    let [x, y, z] = toScene3D(kps[i], kp3d ? kp3d[i] : null, handDepth, wrist, wrist3D, span3D);
     push();
     translate(x, y, z);
     noStroke();
@@ -294,16 +448,67 @@ function computeHandSpan(kp2d) {
   let d3 = dist2d(kp2d[5], kp2d[17]);  // 食指根 → 小指根
   return Math.max(d1, d2, d3);
 }
+function dist3d(a, b) {
+  let dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+// 3D 手掌三角形大小 —— 不受手掌朝向影响，是手的真实物理尺寸
+function computeHandSpan3D(kp3d) {
+  if (!kp3d || kp3d.length < 21) return 0;
+  let d1 = dist3d(kp3d[0], kp3d[5]);
+  let d2 = dist3d(kp3d[0], kp3d[17]);
+  let d3 = dist3d(kp3d[5], kp3d[17]);
+  return Math.max(d1, d2, d3);
+}
+// 3D 投影 span（只用 x,y 忽略 z）—— 与 2D span 受相同的朝向缩短
+// 用 span3D / projectedSpan3D 可以计算出朝向导致的缩短比例
+function computeProjectedSpan3D(kp3d) {
+  if (!kp3d || kp3d.length < 21) return 0;
+  let d1 = Math.sqrt((kp3d[0].x-kp3d[5].x)**2 + (kp3d[0].y-kp3d[5].y)**2);
+  let d2 = Math.sqrt((kp3d[0].x-kp3d[17].x)**2 + (kp3d[0].y-kp3d[17].y)**2);
+  let d3 = Math.sqrt((kp3d[5].x-kp3d[17].x)**2 + (kp3d[5].y-kp3d[17].y)**2);
+  return Math.max(d1, d2, d3);
+}
 
-// 带指数平滑的手大小，过滤旋转瞬间跳变
-function getSmoothedSpan(kp2d) {
-  let raw = computeHandSpan(kp2d);
-  if (smoothedSpan === null) {
-    smoothedSpan = raw;
+
+const overlay = document.getElementById('calibOverlay');
+
+function showCalibStep(step) {
+  const steps = {
+    waitNear: {
+      num: 'STEP 1 / 2',
+      title: '记录最近位置',
+      desc: '手掌张开，正对摄像头<br>手臂尽量向前伸直（靠近摄像头）<br>保持不动 1-2 秒',
+      hint: '准备好后按 空格键 确认',
+    },
+    waitFar: {
+      num: 'STEP 2 / 2',
+      title: '记录最远位置',
+      desc: '保持手掌张开、正对摄像头<br>手臂尽量收回（远离摄像头）<br>保持不动 1-2 秒',
+      hint: '准备好后按 空格键 确认',
+    },
+    done: {
+      num: '✓',
+      title: '校准完成',
+      desc: `近=${calibNearPalm?.toFixed(0)}px　远=${calibFarPalm?.toFixed(0)}px　基准=${refSpan.toFixed(0)}px`,
+      hint: '2 秒后自动关闭...',
+    }
+  };
+  let s = steps[step];
+  if (!s) return;
+  document.getElementById('calibStepNum').textContent = s.num;
+  document.getElementById('calibStepTitle').textContent = s.title;
+  document.getElementById('calibStepDesc').innerHTML = s.desc;
+  document.getElementById('calibStepHint').textContent = s.hint;
+}
+
+function updateCalibSampleDisplay() {
+  let el = document.getElementById('calibStepSamples');
+  if (calibState === 'waitNear' || calibState === 'waitFar') {
+    el.textContent = `采样中: ${calibSamples.length} 帧`;
   } else {
-    smoothedSpan = smoothedSpan * (1 - SMOOTH_FACTOR) + raw * SMOOTH_FACTOR;
+    el.textContent = '';
   }
-  return smoothedSpan;
 }
 
 function startCalibration() {
@@ -311,8 +516,13 @@ function startCalibration() {
   calibNearPalm = null;
   calibFarPalm = null;
   calibSamples = [];
-  smoothedSpan = null; // 重置平滑
-  document.getElementById('status').textContent = '① 把手尽量靠近摄像头，然后按空格确认';
+  handStates = [
+    {span: null, depth: 0, sizeSpan: null, span3D: null, projSpan3D: null, changeRate: 0, wx: null, wy: null},
+    {span: null, depth: 0, sizeSpan: null, span3D: null, projSpan3D: null, changeRate: 0, wx: null, wy: null}
+  ];
+  overlay.style.display = '';          // 清除内联 display，让 CSS class 生效
+  overlay.classList.add('active');
+  showCalibStep('waitNear');
   document.getElementById('calibBtn').textContent = '校准中...';
 }
 
@@ -329,15 +539,31 @@ document.addEventListener('keydown', e => {
     calibNearPalm = median(calibSamples);
     calibSamples = [];
     calibState = 'waitFar';
-    document.getElementById('status').textContent = '② 把手尽量远离摄像头，然后按空格确认';
+    showCalibStep('waitFar');
   } else if (calibState === 'waitFar' && calibSamples.length > 0) {
     e.preventDefault();
     calibFarPalm = median(calibSamples);
     calibSamples = [];
+    // 确保 near > far（近处手掌投影更大）
+    if (calibFarPalm > calibNearPalm) {
+      let tmp = calibFarPalm;
+      calibFarPalm = calibNearPalm;
+      calibNearPalm = tmp;
+    }
+    // 防止两次采样几乎相同导致映射爆炸
+    if (calibNearPalm - calibFarPalm < 20) {
+      calibNearPalm = calibFarPalm + 20;
+    }
     calibState = 'done';
-    document.getElementById('status').textContent =
-      `校准完成！近=${calibNearPalm.toFixed(0)}px  远=${calibFarPalm.toFixed(0)}px`;
+    refSpan = (calibNearPalm + calibFarPalm) / 2;
+    // 重置每只手的 span 和 depth，防止旧值与新 refSpan 不匹配
+    handStates.forEach(hs => { hs.depth = 0; hs.span = null; hs.sizeSpan = null; hs.span3D = null; hs.projSpan3D = null; hs.changeRate = 0; hs.wx = null; hs.wy = null; });
+    showCalibStep('done');
     document.getElementById('calibBtn').textContent = '重新校准';
+    setTimeout(() => {
+      overlay.classList.remove('active');
+      overlay.style.display = 'none';   // 双保险
+    }, 2000);
   }
 });
 
