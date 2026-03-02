@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <title>Phantom Ball — Empty Touch</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #080808;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: 'Helvetica Neue', sans-serif;
+      color: #fff;
+      overflow: hidden;
+    }
+    #ui {
+      margin-top: 14px;
+      display: flex;
+      gap: 16px;
+      align-items: center;
+      font-size: 12px;
+      color: #555;
+    }
+    button {
+      background: #1a1a1a;
+      color: #888;
+      border: 1px solid #2a2a2a;
+      padding: 6px 14px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 12px;
+    }
+    button:hover { background: #2a2a2a; color: #eee; }
+    label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    #status {
+      margin-top: 8px;
+      font-size: 11px;
+      color: #444;
+      letter-spacing: 0.06em;
+    }
+  </style>
+</head>
+<body>
+
+<div id="ui">
+  <button onclick="particles = []">清除轨迹</button>
+  <span>粒子: <span id="pcount">0</span></span>
+  <label><input type="checkbox" id="showSkel" checked> 显示骨骼</label>
+  <label>球大小: <input type="range" id="sizeSlider" min="2" max="14" value="5" style="width:70px"></label>
+</div>
+<div id="status">加载中...</div>
+
+<!-- 完全按照官网示例的版本 -->
+<script src="https://unpkg.com/ml5@1/dist/ml5.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+
+<script>
+// 完全按官方示例结构：全局声明，不用 preload
+let handPose;
+let video;
+let hands = [];
+let particles = [];
+let rotX = 0.25, rotY = 0;
+let dragging = false;
+
+const TIPS = [
+  'thumb_tip',
+  'index_finger_tip',
+  'middle_finger_tip',
+  'ring_finger_tip',
+  'pinky_finger_tip'
+];
+const TIP_HUE = [0, 55, 120, 200, 275];
+
+const CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [0,9],[9,10],[10,11],[11,12],
+  [0,13],[13,14],[14,15],[15,16],
+  [0,17],[17,18],[18,19],[19,20],
+  [5,9],[9,13],[13,17]
+];
+
+class Particle {
+  constructor(x, y, z, hue) {
+    this.x = x; this.y = y; this.z = z;
+    this.hue = hue;
+    this.r = parseFloat(document.getElementById('sizeSlider').value);
+    this.alpha = 230;
+    this.decay = random(0.4, 1.1);
+  }
+  update() { this.alpha -= this.decay; }
+  dead() { return this.alpha <= 0; }
+  show() {
+    push();
+    translate(this.x, this.y, this.z);
+    noStroke();
+    for (let i = 3; i >= 1; i--) {
+      fill(this.hue, 180, 255, this.alpha * 0.07 * i);
+      sphere(this.r * (1 + i * 0.8));
+    }
+    fill(this.hue, 160, 255, this.alpha);
+    sphere(this.r);
+    pop();
+  }
+}
+
+function gotHands(results) {
+  hands = results;
+  document.getElementById('status').textContent =
+    results.length > 0 ? `检测到 ${results.length} 只手` : '把手放在摄像头前...';
+}
+
+function setup() {
+  colorMode(HSB, 360, 255, 255, 255);
+  let cnv = createCanvas(640, 480, WEBGL);
+  cnv.parent(document.body);
+
+  // 官方示例写法
+  video = createCapture(VIDEO);
+  video.size(640, 480);
+  video.hide();
+
+  // 官方示例写法：直接在 setup 里初始化并 detectStart
+  handPose = ml5.handPose();
+  handPose.detectStart(video, gotHands);
+
+  document.getElementById('status').textContent = '模型加载中...';
+
+  cnv.mousePressed(() => { dragging = true; });
+  document.addEventListener('mouseup', () => { dragging = false; });
+  document.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    rotY += (e.movementX || 0) * 0.007;
+    rotX += (e.movementY || 0) * 0.007;
+    rotX = constrain(rotX, -1.2, 1.2);
+  });
+}
+
+function draw() {
+  background(0, 0, 8, 35);
+  ambientLight(40);
+  pointLight(220, 80, 255, 0, -100, 300);
+
+  rotateX(rotX);
+  rotateY(rotY);
+
+  drawGrid();
+
+  for (let hand of hands) {
+    // 指尖生成粒子（用具名属性）
+    for (let ti = 0; ti < TIPS.length; ti++) {
+      let tip = hand[TIPS[ti]];
+      if (!tip) continue;
+      // 摄像头坐标 → 3D 场景坐标（x 翻转使其自然镜像）
+      let sx = map(tip.x, 0, 640, 300, -300);
+      let sy = map(tip.y, 0, 480, -220, 220);
+      let sz = map(tip.z, -150, 150, 120, -120);
+      if (random() < 0.6) {
+        particles.push(new Particle(sx, sy, sz, TIP_HUE[ti]));
+      }
+    }
+    if (document.getElementById('showSkel').checked) {
+      drawSkeleton(hand);
+    }
+  }
+
+  for (let i = particles.length - 1; i >= 0; i--) {
+    particles[i].update();
+    particles[i].show();
+    if (particles[i].dead()) particles.splice(i, 1);
+  }
+
+  document.getElementById('pcount').textContent = particles.length;
+}
+
+function kp3D(kp) {
+  return [
+    map(kp.x, 0, 640, 300, -300),
+    map(kp.y, 0, 480, -220, 220),
+    map(kp.z, -150, 150, 120, -120)
+  ];
+}
+
+function drawSkeleton(hand) {
+  let kps = hand.keypoints;
+  if (!kps || kps.length < 21) return;
+  stroke(160, 100, 255, 65);
+  strokeWeight(1);
+  noFill();
+  for (let [a, b] of CONNECTIONS) {
+    let [ax, ay, az] = kp3D(kps[a]);
+    let [bx, by, bz] = kp3D(kps[b]);
+    line(ax, ay, az, bx, by, bz);
+  }
+  for (let kp of kps) {
+    let [x, y, z] = kp3D(kp);
+    push();
+    translate(x, y, z);
+    noStroke();
+    fill(200, 80, 255, 85);
+    sphere(2.5);
+    pop();
+  }
+}
+
+function drawGrid() {
+  stroke(200, 0, 40, 10);
+  strokeWeight(0.5);
+  let s = 300, step = 60;
+  for (let x = -s; x <= s; x += step) line(x, -s, -180, x, s, -180);
+  for (let y = -s; y <= s; y += step) line(-s, y, -180, s, y, -180);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <title>Phantom Ball — Empty Touch</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: none;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: 'Helvetica Neue', sans-serif;
+      color: #fff;
+      overflow: hidden;
+    }
+    #ui {
+      margin-top: 14px;
+      display: flex;
+      gap: 16px;
+      align-items: center;
+      font-size: 12px;
+      color: #555;
+    }
+    button {
+      background: #1a1a1a; color: #888;
+      border: 1px solid #2a2a2a;
+      padding: 6px 14px; border-radius: 4px;
+      cursor: pointer; font-size: 12px;
+    }
+    button:hover { background: #2a2a2a; color: #eee; }
+    label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    #status { margin-top: 8px; font-size: 11px; color: #444; letter-spacing: 0.06em; }
+    #debug { margin-top: 6px; font-size: 10px; color: #333; font-family: monospace; }
+  </style>
+</head>
+<body>
+
+<div id="ui">
+  <button onclick="particles = []">清除轨迹</button>
+  <span>粒子: <span id="pcount">0</span></span>
+  <label><input type="checkbox" id="showSkel" checked> 显示骨骼</label>
+  <label>球大小: <input type="range" id="sizeSlider" min="2" max="14" value="5" style="width:70px"></label>
+  <label>Z 放大: <input type="range" id="zScale" min="50" max="2000" value="600" style="width:80px"> <span id="zScaleVal">600</span></label>
+</div>
+<div id="status">加载中...</div>
+<div id="debug">z raw: —</div>
+
+<script src="https://unpkg.com/ml5@0.20.0-alpha.3/dist/ml5.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+
+<script>
+let handPose, video;
+let hands = [];
+let particles = [];
+let rotX = 0.25, rotY = 0;
+let dragging = false;
+
+function preload() {
+  ml5.setBackend('webgl');
+  handPose = ml5.handpose({ flipped: true });
+}
+
+// z 的实际范围要靠运行时观察，这里做成可调参数
+// ml5 handpose z 单位和 x/y 不同——它是 relative depth in world space (meters 级别归一化)
+// 实测大约在 -0.1 ~ 0.1 之间，所以需要乘以很大的放大系数
+
+// 指尖在 keypoints/keypoints3D 数组中的索引
+const TIP_IDX = [4, 8, 12, 16, 20];
+const TIP_HUE = [0, 55, 120, 200, 275];
+
+const CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [0,5],[5,6],[6,7],[7,8],
+  [0,9],[9,10],[10,11],[11,12],
+  [0,13],[13,14],[14,15],[15,16],
+  [0,17],[17,18],[18,19],[19,20],
+  [5,9],[9,13],[13,17]
+];
+
+class Particle {
+  constructor(x, y, z, hue) {
+    this.x = x; this.y = y; this.z = z;
+    this.hue = hue;
+    this.r = parseFloat(document.getElementById('sizeSlider').value);
+    this.alpha = 230;
+    this.decay = random(0.4, 1.1);
+  }
+  update() { this.alpha -= this.decay; }
+  dead() { return this.alpha <= 0; }
+  show() {
+    push();
+    translate(this.x, this.y, this.z);
+    noStroke();
+    for (let i = 3; i >= 1; i--) {
+      fill(this.hue, 180, 255, this.alpha * 0.07 * i);
+      sphere(this.r * (1 + i * 0.8));
+    }
+    fill(this.hue, 160, 255, this.alpha);
+    sphere(this.r);
+    pop();
+  }
+}
+
+function gotHands(results) {
+  hands = results;
+  if (results.length > 0) {
+    // 实时显示 z 原始值，帮助理解范围
+    let kp2d = results[0].keypoints;
+    if (kp2d && kp2d.length >= 21) {
+      let depth = estimateHandDepth(kp2d);
+      let wx = kp2d[0].x, wy = kp2d[0].y;
+      let mx = kp2d[9].x, my = kp2d[9].y;
+      let palmPx = Math.sqrt((mx - wx) * (mx - wx) + (my - wy) * (my - wy));
+      document.getElementById('debug').textContent =
+        `palmSize: ${palmPx.toFixed(0)}px  depth: ${depth.toFixed(2)}  (近=正, 远=负)`;
+    }
+    document.getElementById('status').textContent = `检测到 ${results.length} 只手`;
+  } else {
+    document.getElementById('status').textContent = '把手放在摄像头前...';
+  }
+}
+
+function setup() {
+  colorMode(HSB, 360, 255, 255, 255);
+  let cnv = createCanvas(640, 480, WEBGL);
+  cnv.parent(document.body);
+
+  video = createCapture(VIDEO);
+  video.size(640, 480);
+  video.hide();
+
+  // 等摄像头真正 ready 再开始检测
+  video.elt.addEventListener('loadeddata', () => {
+    document.getElementById('status').textContent = '模型加载中，请稍候...';
+    handPose.detectStart(video, gotHands);
+  });
+
+  document.getElementById('status').textContent = '摄像头启动中...';
+
+  // z 放大滑杆显示值
+  document.getElementById('zScale').addEventListener('input', function() {
+    document.getElementById('zScaleVal').textContent = this.value;
+  });
+
+  cnv.mousePressed(() => { dragging = true; });
+  document.addEventListener('mouseup', () => { dragging = false; });
+  document.addEventListener('mousemove', e => {
+    if (!dragging) return;
+    rotY += (e.movementX || 0) * 0.007;
+    rotX += (e.movementY || 0) * 0.007;
+    rotX = constrain(rotX, -1.2, 1.2);
+  });
+}
+
+// 用手掌在画面中的大小估算手到摄像机的距离
+// 手越近 → palmSize 越大 → baseZ 越大（正值靠近观察者）
+// 手越远 → palmSize 越小 → baseZ 越小（负值远离观察者）
+function estimateHandDepth(kp2d) {
+  // 手腕(0) 到 中指根部(9) 的像素距离 = 手掌大小
+  let wx = kp2d[0].x, wy = kp2d[0].y;
+  let mx = kp2d[9].x, my = kp2d[9].y;
+  let palmSize = Math.sqrt((mx - wx) * (mx - wx) + (my - wy) * (my - wy));
+  // 参考值: 手在 "中等距离" 时手掌大概 ~150px（640x480 画面）
+  // 返回归一化偏移量: 0 = 参考距离, 正 = 更近, 负 = 更远
+  let refSize = 150;
+  return (palmSize - refSize) / refSize;
+}
+
+// 将 keypoints (x,y) + keypoints3D (z) 合并转换为 3D 坐标
+// handDepth: 整只手的深度偏移（来自 estimateHandDepth）
+function toScene3D(kp2d, kp3d, handDepth) {
+  let zScale = parseFloat(document.getElementById('zScale').value);
+  // 手指相对于手掌的局部深度
+  let localZ = (kp3d && kp3d.z != null) ? kp3d.z : 0;
+  // 总深度 = 手掌整体深度(大范围) + 手指局部深度(小范围)
+  let totalZ = handDepth * 200 + localZ * zScale;
+  return [
+    map(kp2d.x, 0, 640, 300, -300),   // x: 翻转使镜像自然
+    map(kp2d.y, 0, 480, -220, 220),    // y: 正常映射
+    totalZ                              // z: 整体深度 + 局部深度
+  ];
+}
+
+function draw() {
+  background(0, 0, 8, 35);
+  ambientLight(40);
+  pointLight(220, 80, 255, 0, -100, 300);
+
+  rotateX(rotX);
+  rotateY(rotY);
+
+  drawGrid();
+
+  for (let hand of hands) {
+    let kp2d = hand.keypoints;
+    let kp3d = hand.keypoints3D;
+    if (!kp2d || kp2d.length < 21) continue;
+
+    let handDepth = estimateHandDepth(kp2d);
+
+    for (let ti = 0; ti < TIP_IDX.length; ti++) {
+      let idx = TIP_IDX[ti];
+      let [sx, sy, sz] = toScene3D(kp2d[idx], kp3d ? kp3d[idx] : null, handDepth);
+      if (random() < 0.6) {
+        particles.push(new Particle(sx, sy, sz, TIP_HUE[ti]));
+      }
+    }
+    if (document.getElementById('showSkel').checked) {
+      drawSkeleton(hand, handDepth);
+    }
+  }
+
+  for (let i = particles.length - 1; i >= 0; i--) {
+    particles[i].update();
+    particles[i].show();
+    if (particles[i].dead()) particles.splice(i, 1);
+  }
+
+  document.getElementById('pcount').textContent = particles.length;
+}
+
+function drawSkeleton(hand, handDepth) {
+  let kps = hand.keypoints;
+  let kp3d = hand.keypoints3D;
+  if (!kps || kps.length < 21) return;
+  stroke(160, 100, 255, 65);
+  strokeWeight(1);
+  noFill();
+  for (let [a, b] of CONNECTIONS) {
+    let [ax, ay, az] = toScene3D(kps[a], kp3d ? kp3d[a] : null, handDepth);
+    let [bx, by, bz] = toScene3D(kps[b], kp3d ? kp3d[b] : null, handDepth);
+    line(ax, ay, az, bx, by, bz);
+  }
+  for (let i = 0; i < kps.length; i++) {
+    let [x, y, z] = toScene3D(kps[i], kp3d ? kp3d[i] : null, handDepth);
+    push();
+    translate(x, y, z);
+    noStroke();
+    fill(200, 80, 255, 85);
+    sphere(2.5);
+    pop();
+  }
+}
+
+function drawGrid() {
+  stroke(200, 0, 40, 10);
+  strokeWeight(0.5);
+  let s = 300, step = 60;
+  for (let x = -s; x <= s; x += step) line(x, -s, -180, x, s, -180);
+  for (let y = -s; y <= s; y += step) line(-s, y, -180, s, y, -180);
+}
+</script>
+</body>
+</html>
