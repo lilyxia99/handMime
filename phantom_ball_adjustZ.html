@@ -185,7 +185,8 @@ function gotHands(results) {
       }
       let hs = handStates[0];
       let gate = 1 - constrain((hs.changeRate - 0.02) / 0.06, 0, 1);
-      let dbg = `span: ${rawSpan.toFixed(0)}px  depth: ${hs.depth.toFixed(2)}  gate: ${gate.toFixed(0) == 1 ? '●' : gate.toFixed(0) == 0 ? '○' : '◐'}`;
+      let cor = (hs.span3D > 0.001 && hs.projSpan3D > 0.001) ? (hs.span3D / hs.projSpan3D).toFixed(2) : '-';
+      let dbg = `span: ${rawSpan.toFixed(0)}px  depth: ${hs.depth.toFixed(2)}  cor: ${cor}  gate: ${gate.toFixed(0) == 1 ? '●' : gate.toFixed(0) == 0 ? '○' : '◐'}`;
       if (calibState === 'done') {
         dbg += `  [校准 近=${calibNearPalm.toFixed(0)} 远=${calibFarPalm.toFixed(0)}]`;
       } else if (calibState !== 'idle') {
@@ -308,7 +309,9 @@ function updateHandState(kp2d, kp3d, hi) {
   // 手掌正对：correction ≈ 1，手掌侧转：correction > 1 把缩短补回来
   let depthSpan = hs.span;
   if (hs.span3D > 0.001 && hs.projSpan3D > 0.001) {
-    let correction = constrain(hs.span3D / hs.projSpan3D, 0.5, 3.0);
+    // 限制修正幅度：小角度全补偿，大角度（手指朝镜头）封顶防过度
+    let rawCor = hs.span3D / hs.projSpan3D;
+    let correction = constrain(1 + (rawCor - 1) * 0.6, 0.8, 1.5);
     depthSpan = hs.span * correction;
   }
 
