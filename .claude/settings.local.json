@@ -9,7 +9,14 @@
       "WebFetch(domain:www.npmjs.com)",
       "WebFetch(domain:snyk.io)",
       "WebFetch(domain:developer-archive.leapmotion.com)",
-      "WebFetch(domain:www.adafruit.com)"
+      "WebFetch(domain:www.adafruit.com)",
+      "Bash(python3:*)",
+      "Bash(pip3 install:*)",
+      "Bash(/Users/xialeilei/Developer/p5/handMime/.venv/bin/pip install:*)",
+      "WebFetch(domain:ai.google.dev)",
+      "WebFetch(domain:codepen.io)",
+      "WebFetch(domain:developers.google.com)",
+      "WebFetch(domain:storage.googleapis.com)"
     ]
   }
 }
