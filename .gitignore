@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Depth Anything V2（太大，不上传 GitHub）
+Depth-Anything-V2/
+
+# macOS
+.DS_Store
+
+# IDE
+.claude/
